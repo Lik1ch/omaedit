@@ -48,7 +48,7 @@ struct Decoder {
     int sourceRate = 0, sourceChannels = 0;
     int stream = -1, cacheRate = 0, cacheChannels = 0;
     qint64 cacheFirst = 0;
-    qint64 originSample = 0, audioEnd = 0, timestampTolerance = 0;
+    qint64 originSample = 0, audioEnd = 0, timestampTolerance = 0, continuityTolerance = 0, streamFirst = 0;
     bool knownAudioEnd = false;
     QVector<int> channelMap;
     double duration = 0, fps = 0;
@@ -122,6 +122,14 @@ struct Decoder {
         // Coarse container timestamps may round an otherwise continuous sample
         // boundary by half a clock tick. Do not turn that rounding into gaps.
         timestampTolerance = std::floor(.5*av_q2d(track->time_base)*codec->sample_rate);
+        // Two such timestamps, each rounded by up to half a tick, differ from
+        // their true distance by up to a whole one. A read that starts after a
+        // seek follows on from the first frame it gets, whose timestamp is
+        // itself rounded: PCM in Matroska (millisecond ticks, 1024-sample
+        // packets) is then a tick out from frame to frame, and was refused as
+        // discontinuous, or given a few samples of silence between frames.
+        continuityTolerance = std::floor(av_q2d(track->time_base)*codec->sample_rate);
+        streamFirst = av_rescale_q(track->start_time == AV_NOPTS_VALUE ? 0 : track->start_time,track->time_base,{1,codec->sample_rate})-originSample;
         channelMap = options.channels;
         if (channelMap.size()>64 || std::any_of(channelMap.cbegin(),channelMap.cend(),[&](int ch) { return ch < -1 || ch >= codec->ch_layout.nb_channels; }))
             return fail(QT_TRANSLATE_NOOP("AudioSampleSource","The selected sound channel is invalid."));
@@ -350,7 +358,19 @@ struct Decoder {
                 if (pts == AV_NOPTS_VALUE)
                     return fail(QT_TRANSLATE_NOOP("AudioSampleSource","The source sound lacks sample timing for precise seeking."));
                 qint64 begin = av_rescale_q(pts,track->time_base,{1,codec->sample_rate})-originSample;
-                if (std::abs(begin-inputAt)<=timestampTolerance) begin = inputAt;
+                // The first frame after the seek is placed on the stream's
+                // grid of frames, counted from its first sample, where its
+                // coarse timestamp allows: the frames that follow it are
+                // placed by it, so a frame read from a seek lands on the very
+                // samples it does when the stream is read from its start (PCM
+                // in Matroska, a millisecond tick to 1024 samples, landed up
+                // to 24 samples early or late, a different amount at each seek).
+                bool gridded = false;
+                if (!receivedSamples && timestampTolerance > 0 && frame->nb_samples > 0) {
+                    const qint64 nearest = streamFirst+std::llround(double(begin-streamFirst)/frame->nb_samples)*frame->nb_samples;
+                    if (std::abs(nearest-begin)<=timestampTolerance) { begin = nearest; gridded = true; }
+                }
+                if (!gridded && std::abs(begin-inputAt)<=(receivedSamples ? continuityTolerance : timestampTolerance)) begin = inputAt;
                 if (receivedSamples && begin<inputAt)
                     return fail(QT_TRANSLATE_NOOP("AudioSampleSource","The source sound has a discontinuous sample interval."));
                 if (begin+frame->nb_samples <= inputAt) { av_frame_unref(frame); continue; }
