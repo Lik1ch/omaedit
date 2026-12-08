@@ -24,7 +24,7 @@
     X(optional, titlePixelSize) X(optional, titleMargin) X(optional, titleWidth) X(optional, titleLook) \
     X(optional, speaker) X(flag, ownStyle) X(flag, typed) X(plain, volume) X(plain, pan) X(plain, volumeKf) \
     X(plain, eq) X(plain, fadeIn) X(plain, fadeOut) X(optional, audioCurve) \
-    X(optional, audioMap) X(flag, normalize) X(plain, opacity) X(plain, opacityKf) \
+    X(optional, audioMap) X(optional, audioStream) X(flag, normalize) X(plain, opacity) X(plain, opacityKf) \
     X(plain, rectX) X(plain, rectY) X(plain, rectW) X(plain, rectH) \
     X(plain, rotation) X(plain, anchorX) X(plain, anchorY) X(plain, cropL) \
     X(plain, cropR) X(plain, cropT) X(plain, cropB) X(plain, cropFeather) \
@@ -112,6 +112,10 @@ struct ClipEntry {
     QString eq;
     int fadeIn = 0, fadeOut = 0;
     std::optional<QString> audioCurve, audioMap;
+    // The sound stream it plays, by its index among all the source's streams
+    // (media::AudioStream::index); absent = the source's default sound. Set
+    // on each sound of a recording with more than one stream.
+    std::optional<int> audioStream;
     bool normalize = false;
 
     // Picture.

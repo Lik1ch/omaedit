@@ -418,6 +418,8 @@ static void readSource(edit::ClipInfo *info, ClipEntry &entry) {
         if (const char *timing=info->producer->get("_omaedit.sourceTiming"))
             entry.sourceTiming = QJsonDocument::fromJson(timing).toVariant();
         if (info->producer->get_int("omavid:offline")) entry.offline = true;
+        if (info->producer->get("omavid:audioStream") && info->producer->get_int("omavid:audioStream") >= 0)
+            entry.audioStream = info->producer->get_int("omavid:audioStream");
         const char *sourceMeta = info->producer->get("omavid:sourceMeta");
         if (sourceMeta && *sourceMeta) entry.sourceMeta = QJsonDocument::fromJson(sourceMeta).toVariant();
         const char *retime = info->producer->get("omavid:retime");

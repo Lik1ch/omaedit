@@ -26,6 +26,46 @@ bool Timeline::pathHasAudio(const QString &path) {
     return has;
 }
 
+QList<int> Timeline::soundStreamsOf(const QString &path) {
+    QList<int> streams;
+    if (path.isEmpty() || path.startsWith(QStringLiteral("color:")) || ProjectFile::isProject(path)
+        || !QFileInfo(path).isFile())
+        return streams;
+    const media::Probe probe = media::probeCached(path);
+    if (!probe.valid || probe.audioStreams.size() < 2)
+        return streams;
+    for (const media::AudioStream &stream : probe.audioStreams)
+        streams.append(stream.index);
+    return streams;
+}
+
+bool Timeline::placeFurtherStreams(const QVariantMap &picture, const QList<int> &streams, const QString &link,
+                                   const QVariantMap &sound) {
+    const QString path = picture.value(ClipKey::path).toString();
+    const int start = picture.value(ClipKey::start).toInt();
+    const int in = picture.value(ClipKey::in).toInt();
+    const int out = picture.value(ClipKey::out).toInt();
+    const double speed = picture.value(ClipKey::speed, 1.0).toDouble();
+    const QVariantMap retime = picture.value(ClipKey::retime).toMap();
+    // The channel map is the first stream's: another stream may not have
+    // the channels it names.
+    QVariantMap settings = sound;
+    settings.remove(ClipKey::audioMap);
+    QScopedValueRollback<int> sampling(m_restoreSampling, picture.value(ClipKey::frameBlend).toInt());
+    for (int k = 1; k < streams.size(); ++k) {
+        QScopedValueRollback<int> stream(m_audioStream, streams.at(k));
+        if (!withSourceOrigin(picture, [&] { return connectAt(path, start, in, out, true, -1, speed, false, retime); }))
+            return false;
+        int t = -1, c = -1;
+        if (!placedAudioAt(path, start, &t, &c))
+            return false;
+        if (!settings.isEmpty())
+            applyEntryAttributes(t, c, settings);
+        setLinkAt(t, c, link);
+    }
+    return true;
+}
+
 // A video that was OVERWRITTEN by a new clip (replace, fit to fill,
 // a paste over it) takes its sound with it — an overwrite replaces A1
 // too. A video merely deleted leaves its audio (Alt-delete keeps it).
@@ -235,11 +275,17 @@ bool Timeline::conformLinkedSound(const QVariantList &before) {
     QVariantList clips = entries();
     const QVariantList pristine = clips;
     QHash<QString, int> audioAt; // link → index in `clips`
+    // Every sound of a link: a recording with several sound streams has one
+    // for each, and each follows the picture as the first does.
+    QHash<QString, QList<int>> soundsAt;
     for (int i = 0; i < clips.size(); ++i) {
         const QVariantMap m = clips.at(i).toMap();
         const QString link = m.value(ClipKey::link).toString();
-        if (m.value(ClipKey::audioOnly).toBool() && !link.isEmpty() && !audioAt.contains(link))
-            audioAt.insert(link, i);
+        if (m.value(ClipKey::audioOnly).toBool() && !link.isEmpty()) {
+            if (!audioAt.contains(link))
+                audioAt.insert(link, i);
+            soundsAt[link].append(i);
+        }
     }
     bool dirty = false;
     QList<int> moved; // places in `clips` of the sound that has to change
@@ -325,136 +371,142 @@ bool Timeline::conformLinkedSound(const QVariantList &before) {
         const QVariantMap bv = was.value(link);
         if (!bv.isEmpty() && geo(v) == geo(bv) && !shared.contains(link))
             continue;
-        QVariantMap a = clips.at(audioAt.value(link)).toMap();
-        if (trackLocked(a.value(ClipKey::track).toInt()))
-            continue;
-        const QString path = v.value(ClipKey::path).toString();
-        const bool otherAngle = a.value(ClipKey::path).toString() != path
-                                && !v.value(ClipKey::mcam).toString().isEmpty()
-                                && !m_audioFollowsVideo;
-        a.insert(ClipKey::start, v.value(ClipKey::start));
-        const bool ownSource = !fixedSoundOf(v).isEmpty();
-        if (ownSource) {
-            if (!fixedSoundFor(v, a)) {
-                // The source has nothing under this picture: it has no sound,
-                // and no link to one (a compound's piece keeps what it has).
-                if (place < clips.size()) {
-                    QVariantMap picture = v;
-                    picture.remove(ClipKey::link);
-                    clips[place] = picture;
-                    dropped.insert(audioAt.value(link));
-                    reshaped = dirty = true;
+        for (const int soundPlace : soundsAt.value(link)) {
+            QVariantMap a = clips.at(soundPlace).toMap();
+            if (trackLocked(a.value(ClipKey::track).toInt()))
+                continue;
+            const QString path = v.value(ClipKey::path).toString();
+            const bool otherAngle = a.value(ClipKey::path).toString() != path
+                                    && !v.value(ClipKey::mcam).toString().isEmpty()
+                                    && !m_audioFollowsVideo;
+            a.insert(ClipKey::start, v.value(ClipKey::start));
+            const bool ownSource = !fixedSoundOf(v).isEmpty();
+            if (ownSource) {
+                if (!fixedSoundFor(v, a)) {
+                    // The source has nothing under this picture: it has no sound,
+                    // and no link to one (a compound's piece keeps what it has).
+                    if (place < clips.size()) {
+                        QVariantMap picture = v;
+                        picture.remove(ClipKey::link);
+                        clips[place] = picture;
+                        dropped.insert(soundPlace);
+                        reshaped = dirty = true;
+                    }
+                    continue;
                 }
+            } else if (otherAngle) {
+                // The sound keeps its own angle: the video's trims by delta,
+                // measured from where the sound was BEFORE the edit — a blade
+                // already cut the sound with the picture, so adding the delta
+                // to the bladed sound would trim it twice.
+                int dIn = bv.isEmpty() ? 0 : v.value(ClipKey::in).toInt() - bv.value(ClipKey::in).toInt();
+                int dOut = bv.isEmpty() ? 0 : v.value(ClipKey::out).toInt() - bv.value(ClipKey::out).toInt();
+                if(!bv.isEmpty() && v.value(ClipKey::mcamAngle)!=bv.value(ClipKey::mcamAngle)
+                    && multicamDefinition(v).value("version").toInt()==2) {
+                    // Changing angles changes producer coordinates, not the sound's
+                    // virtual time. Retained sound follows only an actual trim.
+                    const auto from=multicamPoint(bv,multicamDefinition(bv),0,fps());
+                    const auto to=multicamPoint(v,multicamDefinition(v),0,fps());
+                    const double speed=bv.value(ClipKey::speed,1.).toDouble();
+                    dIn=from.valid && to.valid && std::isfinite(speed) && speed!=0.
+                        ? qRound((to.seconds-from.seconds)*fps()/speed)
+                        :v.value(ClipKey::start).toInt()-bv.value(ClipKey::start).toInt();
+                    dOut=dIn+(v.value(ClipKey::out).toInt()-v.value(ClipKey::in).toInt())
+                        -(bv.value(ClipKey::out).toInt()-bv.value(ClipKey::in).toInt());
+                }
+                const QVariantMap base = !bv.isEmpty() && wasAudio.contains(link) ? wasAudio.value(link) : a;
+                a.insert(ClipKey::in, qMax(0, base.value(ClipKey::in).toInt() + dIn));
+                a.insert(ClipKey::out, qMax(a.value(ClipKey::in).toInt(), base.value(ClipKey::out).toInt() + dOut));
+            } else {
+                if (a.value(ClipKey::path).toString() != path) {
+                    // Source interpretation belongs to the replacement media too.
+                    // Retaining the old audio hint would import it under the new
+                    // path during rebuild and retime an already baked render again.
+                    if (v.contains(ClipKey::sourceMeta))
+                        a.insert(ClipKey::sourceMeta, v.value(ClipKey::sourceMeta));
+                    else
+                        a.remove(ClipKey::sourceMeta);
+                    // A stream of the old recording plays on in the new one
+                    // only where the new one has it; otherwise its default sound.
+                    if (a.contains(ClipKey::audioStream) && !soundStreamsOf(path).contains(a.value(ClipKey::audioStream).toInt()))
+                        a.remove(ClipKey::audioStream);
+                }
+                // Volume automation is counted from the clip's first frame. A new
+                // head moves the material under it, so the keys move the other
+                // way and stay on the sound they were set on, as a picture's own
+                // keys do when it is trimmed. (A new source or speed is not a trim.)
+                const int headMoved = v.value(ClipKey::in).toInt() - a.value(ClipKey::in).toInt();
+                if (headMoved != 0 && a.value(ClipKey::path).toString() == path
+                    && qFuzzyCompare(a.value(ClipKey::speed, 1.0).toDouble(), v.value(ClipKey::speed, 1.0).toDouble())
+                    && !v.contains(ClipKey::retime) && !a.contains(ClipKey::retime)
+                    && !a.value(ClipKey::volumeKf).toList().isEmpty()) {
+                    QVariantList keys;
+                    for (const QVariant &k : a.value(ClipKey::volumeKf).toList()) {
+                        QVariantMap key = k.toMap();
+                        key.insert(QStringLiteral("frame"), key.value(QStringLiteral("frame")).toInt() - headMoved);
+                        keys.append(key);
+                    }
+                    a[ClipKey::volumeKf] = keys;
+                }
+                a.insert(ClipKey::path, path);
+                a.insert(ClipKey::in, v.value(ClipKey::in));
+                a.insert(ClipKey::out, v.value(ClipKey::out));
+                {
+                    // Its volume automation is in clip frames: a new speed rescales
+                    // it as the picture's own keys are.
+                    const double was = qAbs(a.value(ClipKey::speed, 1.0).toDouble());
+                    const double now = qAbs(v.value(ClipKey::speed, 1.0).toDouble());
+                    if (was > 0 && now > 0 && !qFuzzyCompare(was, now) && !v.contains(ClipKey::retime) && !a.contains(ClipKey::retime)
+                        && !a.value(ClipKey::volumeKf).toList().isEmpty())
+                        a[ClipKey::volumeKf] = EditEngine::scaledCurve(a.value(ClipKey::volumeKf).toList(), was / now);
+                }
+                a.insert(ClipKey::speed, v.value(ClipKey::speed, 1.0));
+                if(v.contains(ClipKey::sourceOrigin))a[ClipKey::sourceOrigin]=v.value(ClipKey::sourceOrigin);
+                else a.remove(ClipKey::sourceOrigin);
+                if (v.contains(ClipKey::retime)) a[ClipKey::retime] = v.value(ClipKey::retime);
+                else a.remove(ClipKey::retime);
+                a.insert(ClipKey::length, v.value(ClipKey::length));
+                a.insert(ClipKey::frames, v.value(ClipKey::frames));
+            }
+            // (The sound of a multicam clip with a sound source of its own takes
+            // the fade of an edge it shares with its picture, and no transition:
+            // the sound each side of one is the same source, and plays through.)
+            const bool sameHead = a.value(ClipKey::start).toInt() == v.value(ClipKey::start).toInt();
+            const bool sameTail = a.value(ClipKey::start).toInt() + a.value(ClipKey::frames).toInt()
+                                  == v.value(ClipKey::start).toInt() + v.value(ClipKey::frames).toInt();
+            for (const QString &key : {ClipKey::fadeIn, ClipKey::fadeOut, ClipKey::mixOut, ClipKey::mixIn, ClipKey::mixAlign, ClipKey::mixExtA, ClipKey::mixExtB})
+                if (v.contains(key) && (!ownSource || (sameHead && key == ClipKey::fadeIn) || (sameTail && key == ClipKey::fadeOut)))
+                    a.insert(key, v.value(key));
+                else
+                    a.remove(key);
+            a.remove(ClipKey::mixStyle); // a crossfade has no wipe
+            auto oldAudio = clips.at(soundPlace).toMap();
+            // entries() supplies an empty style even when no marker is attached.
+            if (oldAudio.value(ClipKey::mixStyle).toString().isEmpty()) oldAudio.remove(ClipKey::mixStyle);
+            auto withoutFades = a;
+            for (const QString &key : {ClipKey::fadeIn, ClipKey::fadeOut}) {
+                oldAudio.remove(key); withoutFades.remove(key);
+            }
+            // Already where its picture is, fades and all (a ripple carried it
+            // there): nothing to do. Every clip downstream of a ripple comes
+            // through here.
+            const QVariantMap standing = clips.at(soundPlace).toMap();
+            if (oldAudio == withoutFades && standing.value(ClipKey::fadeIn, 0).toInt() == a.value(ClipKey::fadeIn, 0).toInt()
+                && standing.value(ClipKey::fadeOut, 0).toInt() == a.value(ClipKey::fadeOut, 0).toInt())
+                continue;
+            if (oldAudio == withoutFades
+                && setFadesOn(a.value(ClipKey::track).toInt(), a.value(ClipKey::index).toInt(),
+                              a.value(ClipKey::fadeIn).toInt(), a.value(ClipKey::fadeOut).toInt())) {
+                // A linked fade needs only its audio filters updated. Reopening
+                // every clip here made even a short fade handle release expensive.
+                clips[soundPlace] = a;
+                changed = true;
                 continue;
             }
-        } else if (otherAngle) {
-            // The sound keeps its own angle: the video's trims by delta,
-            // measured from where the sound was BEFORE the edit — a blade
-            // already cut the sound with the picture, so adding the delta
-            // to the bladed sound would trim it twice.
-            int dIn = bv.isEmpty() ? 0 : v.value(ClipKey::in).toInt() - bv.value(ClipKey::in).toInt();
-            int dOut = bv.isEmpty() ? 0 : v.value(ClipKey::out).toInt() - bv.value(ClipKey::out).toInt();
-            if(!bv.isEmpty() && v.value(ClipKey::mcamAngle)!=bv.value(ClipKey::mcamAngle)
-                && multicamDefinition(v).value("version").toInt()==2) {
-                // Changing angles changes producer coordinates, not the sound's
-                // virtual time. Retained sound follows only an actual trim.
-                const auto from=multicamPoint(bv,multicamDefinition(bv),0,fps());
-                const auto to=multicamPoint(v,multicamDefinition(v),0,fps());
-                const double speed=bv.value(ClipKey::speed,1.).toDouble();
-                dIn=from.valid && to.valid && std::isfinite(speed) && speed!=0.
-                    ? qRound((to.seconds-from.seconds)*fps()/speed)
-                    :v.value(ClipKey::start).toInt()-bv.value(ClipKey::start).toInt();
-                dOut=dIn+(v.value(ClipKey::out).toInt()-v.value(ClipKey::in).toInt())
-                    -(bv.value(ClipKey::out).toInt()-bv.value(ClipKey::in).toInt());
-            }
-            const QVariantMap base = !bv.isEmpty() && wasAudio.contains(link) ? wasAudio.value(link) : a;
-            a.insert(ClipKey::in, qMax(0, base.value(ClipKey::in).toInt() + dIn));
-            a.insert(ClipKey::out, qMax(a.value(ClipKey::in).toInt(), base.value(ClipKey::out).toInt() + dOut));
-        } else {
-            if (a.value(ClipKey::path).toString() != path) {
-                // Source interpretation belongs to the replacement media too.
-                // Retaining the old audio hint would import it under the new
-                // path during rebuild and retime an already baked render again.
-                if (v.contains(ClipKey::sourceMeta))
-                    a.insert(ClipKey::sourceMeta, v.value(ClipKey::sourceMeta));
-                else
-                    a.remove(ClipKey::sourceMeta);
-            }
-            // Volume automation is counted from the clip's first frame. A new
-            // head moves the material under it, so the keys move the other
-            // way and stay on the sound they were set on, as a picture's own
-            // keys do when it is trimmed. (A new source or speed is not a trim.)
-            const int headMoved = v.value(ClipKey::in).toInt() - a.value(ClipKey::in).toInt();
-            if (headMoved != 0 && a.value(ClipKey::path).toString() == path
-                && qFuzzyCompare(a.value(ClipKey::speed, 1.0).toDouble(), v.value(ClipKey::speed, 1.0).toDouble())
-                && !v.contains(ClipKey::retime) && !a.contains(ClipKey::retime)
-                && !a.value(ClipKey::volumeKf).toList().isEmpty()) {
-                QVariantList keys;
-                for (const QVariant &k : a.value(ClipKey::volumeKf).toList()) {
-                    QVariantMap key = k.toMap();
-                    key.insert(QStringLiteral("frame"), key.value(QStringLiteral("frame")).toInt() - headMoved);
-                    keys.append(key);
-                }
-                a[ClipKey::volumeKf] = keys;
-            }
-            a.insert(ClipKey::path, path);
-            a.insert(ClipKey::in, v.value(ClipKey::in));
-            a.insert(ClipKey::out, v.value(ClipKey::out));
-            {
-                // Its volume automation is in clip frames: a new speed rescales
-                // it as the picture's own keys are.
-                const double was = qAbs(a.value(ClipKey::speed, 1.0).toDouble());
-                const double now = qAbs(v.value(ClipKey::speed, 1.0).toDouble());
-                if (was > 0 && now > 0 && !qFuzzyCompare(was, now) && !v.contains(ClipKey::retime) && !a.contains(ClipKey::retime)
-                    && !a.value(ClipKey::volumeKf).toList().isEmpty())
-                    a[ClipKey::volumeKf] = EditEngine::scaledCurve(a.value(ClipKey::volumeKf).toList(), was / now);
-            }
-            a.insert(ClipKey::speed, v.value(ClipKey::speed, 1.0));
-            if(v.contains(ClipKey::sourceOrigin))a[ClipKey::sourceOrigin]=v.value(ClipKey::sourceOrigin);
-            else a.remove(ClipKey::sourceOrigin);
-            if (v.contains(ClipKey::retime)) a[ClipKey::retime] = v.value(ClipKey::retime);
-            else a.remove(ClipKey::retime);
-            a.insert(ClipKey::length, v.value(ClipKey::length));
-            a.insert(ClipKey::frames, v.value(ClipKey::frames));
+            clips[soundPlace] = a;
+            moved.append(soundPlace);
+            dirty = true;
         }
-        // (The sound of a multicam clip with a sound source of its own takes
-        // the fade of an edge it shares with its picture, and no transition:
-        // the sound each side of one is the same source, and plays through.)
-        const bool sameHead = a.value(ClipKey::start).toInt() == v.value(ClipKey::start).toInt();
-        const bool sameTail = a.value(ClipKey::start).toInt() + a.value(ClipKey::frames).toInt()
-                              == v.value(ClipKey::start).toInt() + v.value(ClipKey::frames).toInt();
-        for (const QString &key : {ClipKey::fadeIn, ClipKey::fadeOut, ClipKey::mixOut, ClipKey::mixIn, ClipKey::mixAlign, ClipKey::mixExtA, ClipKey::mixExtB})
-            if (v.contains(key) && (!ownSource || (sameHead && key == ClipKey::fadeIn) || (sameTail && key == ClipKey::fadeOut)))
-                a.insert(key, v.value(key));
-            else
-                a.remove(key);
-        a.remove(ClipKey::mixStyle); // a crossfade has no wipe
-        auto oldAudio = clips.at(audioAt.value(link)).toMap();
-        // entries() supplies an empty style even when no marker is attached.
-        if (oldAudio.value(ClipKey::mixStyle).toString().isEmpty()) oldAudio.remove(ClipKey::mixStyle);
-        auto withoutFades = a;
-        for (const QString &key : {ClipKey::fadeIn, ClipKey::fadeOut}) {
-            oldAudio.remove(key); withoutFades.remove(key);
-        }
-        // Already where its picture is, fades and all (a ripple carried it
-        // there): nothing to do. Every clip downstream of a ripple comes
-        // through here.
-        const QVariantMap standing = clips.at(audioAt.value(link)).toMap();
-        if (oldAudio == withoutFades && standing.value(ClipKey::fadeIn, 0).toInt() == a.value(ClipKey::fadeIn, 0).toInt()
-            && standing.value(ClipKey::fadeOut, 0).toInt() == a.value(ClipKey::fadeOut, 0).toInt())
-            continue;
-        if (oldAudio == withoutFades
-            && setFadesOn(a.value(ClipKey::track).toInt(), a.value(ClipKey::index).toInt(),
-                          a.value(ClipKey::fadeIn).toInt(), a.value(ClipKey::fadeOut).toInt())) {
-            // A linked fade needs only its audio filters updated. Reopening
-            // every clip here made even a short fade handle release expensive.
-            clips[audioAt.value(link)] = a;
-            changed = true;
-            continue;
-        }
-        clips[audioAt.value(link)] = a;
-        moved.append(audioAt.value(link));
-        dirty = true;
     }
     // A sound given its picture's transition crosses over with the sound
     // beside it on its own track. Where that is not the other picture's
@@ -743,6 +795,7 @@ bool Timeline::replaceLaneEntries(const QVariantList &was, const QVariantList &n
             || trackLocked(lane) || !m_tracks[size_t(lane)].audioEntries.isEmpty()
             || old.value(ClipKey::audioOnly).toBool() != a.value(ClipKey::audioOnly).toBool()
             || old.value(ClipKey::path) != a.value(ClipKey::path)
+            || old.value(ClipKey::audioStream, -1) != a.value(ClipKey::audioStream, -1)
             || old.value(ClipKey::speed, 1.0) != a.value(ClipKey::speed, 1.0)
             || old.contains(ClipKey::retime) || a.contains(ClipKey::retime)
             || old.contains(ClipKey::audioTiming) || a.contains(ClipKey::audioTiming)
@@ -873,14 +926,29 @@ bool Timeline::detachAudioOn(int track, int index) {
     if (!rebuild(clips, pristine))
         return false;
     QScopedValueRollback<int> sampling(m_restoreSampling,map.value(ClipKey::frameBlend).toInt());
-    if (!withSourceOrigin(map,[&]{return connectAt(path,start,in,out,true,-1,speed,false,map.value(ClipKey::retime).toMap());})) {
-        restore(pristine);
-        return false;
+    // A recording with several sound streams: a sound for each, the first here.
+    const QList<int> streams = soundStreamsOf(path);
+    {
+        QScopedValueRollback<int> stream(m_audioStream, streams.isEmpty() ? -1 : streams.first());
+        if (!withSourceOrigin(map,[&]{return connectAt(path,start,in,out,true,-1,speed,false,map.value(ClipKey::retime).toMap());})) {
+            restore(pristine);
+            return false;
+        }
     }
     int t = -1, c = -1;
     if (volume != 0.0 && placedAudioAt(path, start, &t, &c))
         setVolumeAt(t, c, volume);
     linkDetached(track, index, map.value(ClipKey::link).toString());
+    if (streams.size() > 1) {
+        const QString link = entryMapOn(track, index).value(ClipKey::link).toString();
+        QVariantMap sound;
+        if (volume != 0.0)
+            sound.insert(ClipKey::volume, volume);
+        if (link.isEmpty() || !placeFurtherStreams(map, streams, link, sound)) {
+            restore(pristine);
+            return false;
+        }
+    }
     return true;
 }
 
@@ -926,6 +994,17 @@ bool Timeline::reattachAudioOn(int track, int index) {
         return false;
     int mate = -1;
     const QString link = map.value(ClipKey::link).toString();
+    // A recording's several sound streams, each a sound of the link: a clip
+    // whole again plays its default stream alone, so the others would be lost.
+    if (!link.isEmpty()) {
+        int sounds = 0;
+        for (const QVariant &v : std::as_const(clips))
+            if (v.toMap().value(ClipKey::audioOnly).toBool() && v.toMap().value(ClipKey::link).toString() == link
+                && v.toMap().contains(ClipKey::audioStream))
+                ++sounds;
+        if (sounds > 1)
+            return false;
+    }
     for (int i = 0; i < clips.size() && mate < 0 && !link.isEmpty(); ++i) {
         const QVariantMap m = clips.at(i).toMap();
         // The link only breaks ties: a mate that has been moved or trimmed
@@ -1015,9 +1094,15 @@ bool Timeline::detachAudio(int index) {
             if (!narrow && !rebuild(clips, pristine))
                 return false;
             QScopedValueRollback<int> sampling(m_restoreSampling,map.value(ClipKey::frameBlend).toInt());
-            if (!withSourceOrigin(map,[&]{return connectAt(path,start,in,out,true,-1,speed,false,map.value(ClipKey::retime).toMap());})) {
-                restore(pristine); // roll the whole detach back
-                return false;
+            // A recording with several sound streams: a sound for each, the
+            // first here and the others once it is linked.
+            const QList<int> streams = soundStreamsOf(path);
+            {
+                QScopedValueRollback<int> stream(m_audioStream, streams.isEmpty() ? -1 : streams.first());
+                if (!withSourceOrigin(map,[&]{return connectAt(path,start,in,out,true,-1,speed,false,map.value(ClipKey::retime).toMap());})) {
+                    restore(pristine); // roll the whole detach back
+                    return false;
+                }
             }
             // Where the sound landed, found once: finding it reads the whole
             // clip list, and neither its settings nor the link move it.
@@ -1030,6 +1115,10 @@ bool Timeline::detachAudio(int index) {
             setLinkAt(0, clip, link);
             if (placed)
                 setLinkAt(t, c, link);
+            if (streams.size() > 1 && !placeFurtherStreams(map, streams, link, sound)) {
+                restore(pristine);
+                return false;
+            }
             return true;
         }
         ++clip;

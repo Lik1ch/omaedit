@@ -163,6 +163,15 @@ Probe probe(const QString &path) {
             }
         } else if (par->codec_type == AVMEDIA_TYPE_AUDIO && par->ch_layout.nb_channels > 0) {
             p.hasAudio = true;
+            {
+                AudioStream stream;
+                stream.index = int(i);
+                stream.channels = par->ch_layout.nb_channels;
+                stream.sampleRate = par->sample_rate;
+                if (const AVDictionaryEntry *t = av_dict_get(s->metadata, "title", nullptr, 0)) stream.title = QString::fromUtf8(t->value);
+                if (const AVDictionaryEntry *l = av_dict_get(s->metadata, "language", nullptr, 0)) stream.language = QString::fromUtf8(l->value);
+                p.audioStreams.append(stream);
+            }
             if (!meta.contains(QStringLiteral("audioCodec"))) {
                 const QString sampleFmt = par->format >= 0 ? QString::fromLatin1(av_get_sample_fmt_name(AVSampleFormat(par->format))) : QString();
                 meta.insert(QStringLiteral("audioCodec"), codecName);

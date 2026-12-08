@@ -7,10 +7,22 @@
 // clock, stills held for kStillFrames), so a file means the same thing wherever
 // it is opened.
 
+#include <QList>
 #include <QString>
 #include <QVariantMap>
 
 namespace media {
+
+// One sound stream of a file, as a clip can be told to play it: its index
+// among all the container's streams (what AudioSampleSource::Options::
+// streamIndex and a clip's audioStream name), its channels and what the file
+// calls it.
+struct AudioStream {
+    int index = -1;
+    int channels = 0;
+    int sampleRate = 0;
+    QString title, language;
+};
 
 struct Probe {
     bool valid = false;
@@ -33,6 +45,9 @@ struct Probe {
     // sampleRate, sampleFormat, audioBitDepth, pixelAspect, camera keys,
     // colorSpace, created, timecode, timecodeFrames, make, model, containerTags.
     QVariantMap metadata;
+    // Every sound stream with channels, in the file's order (an attached
+    // cover is no picture, but a sound stream is always listed).
+    QList<AudioStream> audioStreams;
 
     double fps() const { return fpsDen > 0 ? double(fpsNum) / fpsDen : 0; }
 };

@@ -383,6 +383,7 @@ bool Timeline::joinOn(int track, int index) {
         || !qFuzzyCompare(a.value(ClipKey::speed, 1.0).toDouble(),
                           b.value(ClipKey::speed, 1.0).toDouble())
         || a.value(ClipKey::audioOnly) != b.value(ClipKey::audioOnly)
+        || a.value(ClipKey::audioStream, -1) != b.value(ClipKey::audioStream, -1)
         || a.value(ClipKey::videoOnly) != b.value(ClipKey::videoOnly)
         // A speed ramp or a held frame on one side only would be lost.
         || a.value(ClipKey::retime) != b.value(ClipKey::retime)
@@ -574,12 +575,17 @@ edit::Producer Timeline::makeLaneProducer(const QString &path, bool audioOnly,
         && !path.startsWith("color:") && !MediaPlayer::isStillPath(path)
         && generatorKindOf(path).isEmpty() && !path.startsWith("tone:")
         && !(QFileInfo(path).isAbsolute() && !QFileInfo::exists(path) && m_allowOffline
-             && !QFileInfo::exists(playbackPath(path))))
-        return makeSampledProducer(path,audioOnly,speed,videoOnly,retime,m_restoreSampling);
+             && !QFileInfo::exists(playbackPath(path)))) {
+        edit::Producer sampled = makeSampledProducer(path,audioOnly,speed,videoOnly,retime,m_restoreSampling);
+        if (audioOnly && m_audioStream >= 0 && sampled.is_valid()) sampled.set("omavid:audioStream", m_audioStream);
+        return sampled;
+    }
     if (!retime.isEmpty()) {
         if (!qFuzzyCompare(speed, 1.0)) return edit::Producer();
         auto source = makeLaneProducer(path, audioOnly, 1.0, videoOnly);
-        return wrapRetime(source, retime);
+        edit::Producer wrapped = wrapRetime(source, retime);
+        if (audioOnly && m_audioStream >= 0 && wrapped.is_valid()) wrapped.set("omavid:audioStream", m_audioStream);
+        return wrapped;
     }
     const QVariantMap settings = m_mediaSources.value(path).toMap();
     const bool userRetimed = speed != 0.0 && !qFuzzyCompare(speed, 1.0);
@@ -616,6 +622,12 @@ edit::Producer Timeline::makeLaneProducer(const QString &path, bool audioOnly,
     if (audioOnly) {
         producer.set("video_index", -1); // avformat: drop the video stream
         producer.set("omavid:audioOnly", 1);
+        // One stream of a recording with several: the mixer and the wave
+        // read it from the clip's audioStream.
+        if (m_audioStream >= 0) {
+            producer.set("omavid:audioStream", m_audioStream);
+            producer.set("audio_index", m_audioStream);
+        }
     } else if (videoOnly) {
         producer.set("audio_index", -1); // the detached-video half, on a lane
         producer.set("omavid:videoOnly", 1);
@@ -658,12 +670,20 @@ bool Timeline::splitOn(int track, int position) {
     if (index >= 0 && !link.isEmpty() && !m_linkingSplit) {
         const bool sound = map.value(ClipKey::audioOnly).toBool();
         bool soundless = !sound && !fixedSoundOf(map).isEmpty();
+        // The picture of the link, and every other sound of it: a recording
+        // with several sound streams has one on each of its tracks, and a
+        // blade on any of them cuts them all.
+        QList<QPair<int, int>> mates;
+        bool picture = false;
         for (const QVariant &e : entries()) {
             const QVariantMap mate = e.toMap();
             const int mateTrack = mate.value(ClipKey::track).toInt();
+            const bool mateSound = mate.value(ClipKey::audioOnly).toBool();
             if (mateTrack == track || mate.value(ClipKey::link).toString() != link
-                || mate.value(ClipKey::audioOnly).toBool() == sound)
+                || (mateSound == sound && !sound))
                 continue;
+            if (mateSound == sound && !mate.contains(ClipKey::audioStream))
+                continue; // two sounds share a link only as one recording's streams
             soundless = false;
             const int mateStart = mate.value(ClipKey::start).toInt();
             if (position <= mateStart || position >= mateStart + mate.value(ClipKey::frames).toInt())
@@ -672,15 +692,25 @@ bool Timeline::splitOn(int track, int position) {
                                                  : mate.value(ClipKey::index).toInt();
             if (mateIndex < 0)
                 break;
+            if (!mateSound) {
+                if (picture)
+                    continue;
+                picture = true;
+            }
+            mates.append({mateTrack, mateIndex});
+        }
+        QString fresh;
+        for (const auto &mate : std::as_const(mates)) {
             m_linkingSplit = true;
-            const bool ok = splitOn(mateTrack, position);
+            const bool ok = splitOn(mate.first, position);
             m_linkingSplit = false;
             if (ok) {
-                const QString fresh = newLinkId();
-                setLinkAt(track, index + 1, fresh);
-                setLinkAt(mateTrack, mateIndex + 1, fresh);
+                if (fresh.isEmpty()) {
+                    fresh = newLinkId();
+                    setLinkAt(track, index + 1, fresh);
+                }
+                setLinkAt(mate.first, mate.second + 1, fresh);
             }
-            break;
         }
         // (See splitAt: a sound the editor removed stays removed for both parts.)
         if (soundless)
@@ -1467,6 +1497,9 @@ bool Timeline::pasteClip(int track, int position, const QVariantMap &input,
     QScopedValueRollback<int> sampling(m_restoreSampling,entry.value(ClipKey::frameBlend).toInt());
     std::optional<double> origin;if(!SourceTiming::readOrigin(entry,origin))return false;
     QScopedValueRollback<std::optional<double>> originScope(m_sourceOrigin,origin);
+    // A sound of one of a recording's streams stays that stream's.
+    QScopedValueRollback<int> stream(m_audioStream, entry.value(ClipKey::audioOnly).toBool()
+                                                        ? entry.value(ClipKey::audioStream, -1).toInt() : -1);
     if (track < 0 || track > trackCount() || position < 0)
         return false;
     if (!entry.value(ClipKey::compoundJson).toString().isEmpty())
@@ -1805,6 +1838,9 @@ bool Timeline::splitAt(int position) {
     const QString link = map.value(ClipKey::link).toString();
     if (clip >= 0 && !link.isEmpty() && !m_linkingSplit) {
         bool soundless = !fixedSoundOf(map).isEmpty();
+        // Every sound of the link (a recording with several sound streams has
+        // one on each of its tracks), each on a track of its own.
+        QList<QPair<int, int>> mates;
         for (const QVariant &e : entries()) {
             const QVariantMap a = e.toMap();
             if (!a.value(ClipKey::audioOnly).toBool()
@@ -1812,19 +1848,25 @@ bool Timeline::splitAt(int position) {
                 continue;
             soundless = false;
             const int aStart = a.value(ClipKey::start).toInt();
-            if (position <= aStart || position >= aStart + a.value(ClipKey::frames).toInt())
-                break;
-            const int track = a.value(ClipKey::track).toInt();
-            const int aIndex = a.value(ClipKey::index).toInt();
+            if (position <= aStart || position >= aStart + a.value(ClipKey::frames).toInt()) {
+                if (mates.isEmpty())
+                    break;
+                continue;
+            }
+            mates.append({a.value(ClipKey::track).toInt(), a.value(ClipKey::index).toInt()});
+        }
+        QString fresh;
+        for (const auto &mate : std::as_const(mates)) {
             m_linkingSplit = true;
-            const bool ok = splitOn(track, position);
+            const bool ok = splitOn(mate.first, position);
             m_linkingSplit = false;
             if (ok) {
-                const QString fresh = newLinkId();
-                setLinkAt(0, clip + 1, fresh);
-                setLinkAt(track, aIndex + 1, fresh);
+                if (fresh.isEmpty()) {
+                    fresh = newLinkId();
+                    setLinkAt(0, clip + 1, fresh);
+                }
+                setLinkAt(mate.first, mate.second + 1, fresh);
             }
-            break;
         }
         // A multicam clip with a sound source of its own, linked to a sound
         // that is not there: the editor removed it. A picture of such a clip

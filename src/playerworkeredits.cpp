@@ -1079,16 +1079,32 @@ void PlayerWorker::moveClips(const QVariantList &moves) {
     // A clip moved without its linked partner (picked alone) stops being
     // linked: the partner stays where it is, now and at later edits.
     QSet<QString> loose;
+    // Sounds a link has more than one of (a recording's sound streams): one
+    // moved alone leaves the link by itself, and the picture keeps the others.
+    QHash<QString, int> soundsOf;
+    for (const QVariant &v : before) {
+        const QVariantMap e = v.toMap();
+        if (e.value(ClipKey::audioOnly).toBool() && !e.value(ClipKey::link).toString().isEmpty())
+            ++soundsOf[e.value(ClipKey::link).toString()];
+    }
+    QList<QPair<int, int>> looseSounds;
     for (const QVariant &v : moves) {
         const QVariantMap m = v.toMap();
         if (!m.value(QStringLiteral("alone")).toBool())
             continue;
-        const QString link = m_timeline.entryMapOn(m.value(QStringLiteral("track")).toInt(),
-                                                   m.value(QStringLiteral("index")).toInt())
-                                 .value(QStringLiteral("link")).toString();
-        if (!link.isEmpty())
+        const QVariantMap moved = m_timeline.entryMapOn(m.value(QStringLiteral("track")).toInt(),
+                                                        m.value(QStringLiteral("index")).toInt());
+        const QString link = moved.value(QStringLiteral("link")).toString();
+        if (link.isEmpty())
+            continue;
+        if (moved.value(ClipKey::audioOnly).toBool() && soundsOf.value(link) > 1)
+            looseSounds.append({moved.value(ClipKey::track).toInt(), moved.value(ClipKey::index).toInt()});
+        else
             loose.insert(link);
     }
+    for (const auto &sound : std::as_const(looseSounds))
+        if (!loose.contains(m_timeline.entryMapOn(sound.first, sound.second).value(ClipKey::link).toString()))
+            m_timeline.setLinkAt(sound.first, sound.second, QString());
     if (!loose.isEmpty())
         for (const QVariant &v : before) {
             const QVariantMap e = v.toMap();

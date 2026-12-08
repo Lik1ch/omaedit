@@ -807,6 +807,7 @@ bool Timeline::restoreLaneEntry(const ClipEntry &e, int start, int clipIndex, bo
         // its frames from the title's head: the entry counts them apart.)
         placed = connectTitleAt(title, start, e.frames + e.mixIn, style, laneNumber);
     } else {
+        QScopedValueRollback<int> stream(m_audioStream, e.audioOnly ? e.audioStream.value_or(-1) : -1);
         placed = connectAt(e.path, start, e.in, e.out, e.audioOnly, laneNumber, e.speed, e.videoOnly, e.retimeMap());
     }
     *landed = placed;

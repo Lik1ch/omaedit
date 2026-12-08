@@ -347,6 +347,17 @@ public:
     bool detachUpperTrackSound();
     bool conformLinkedSound(const QVariantList &before);
     bool pathHasAudio(const QString &path);
+    // The sound streams of a recording that a detach gives a clip each, by
+    // their index among the file's streams: all of them when it has more
+    // than one (a screen recording's voice and its game, say), none (one
+    // clip of its default sound, as always) otherwise.
+    QList<int> soundStreamsOf(const QString &path);
+    // After a detach placed the first stream's sound and linked it with
+    // `link`: a sound for each further stream of `streams`, on the next free
+    // audio track, linked the same and given `sound`'s settings. False, with
+    // nothing rolled back, when one could not be placed.
+    bool placeFurtherStreams(const QVariantMap &picture, const QList<int> &streams, const QString &link,
+                             const QVariantMap &sound);
     // Multicam audio-follows-video: off, a linked audio clip keeps its own
     // angle when the video switches (it still rides trims by the same deltas).
     // (A clip with a sound source of its own, fixedSoundOf, pays it no heed.)
@@ -1296,6 +1307,10 @@ private:
     // mode (including missing/legacy 0), so loading never migrates pictures.
     int m_restoreSampling = FrameSampling::Floor;
     std::optional<double> m_sourceOrigin;
+    // The sound stream a sound clip placed now plays (ClipEntry::audioStream):
+    // -1, the source's default, unless a restore or a split of a recording's
+    // streams scopes it to one.
+    int m_audioStream = -1;
     QHash<QString, int> m_offlineLengths;
     // An edit may prepare independent picture playlists against this immutable
     // clock, then transfer them only after every picture/sound graph succeeds.
